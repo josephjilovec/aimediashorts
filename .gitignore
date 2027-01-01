@@ -47,6 +47,8 @@ ALL_BOTS_MEDIA_INBOX/
 *.log
 processed_media_ledger.json
 dispatched_*.json
+dispatched_*.lock
+.dispatch-*
 
 # OS & Editor
 .DS_Store

@@ -213,11 +213,15 @@ The `bot_connectors/` module contains pre-built adapters:
 
 ### Testing in Dry-Run Mode
 
-You can test all bot connectors safely without posting real content to your accounts:
+Preview the local queue without posting content or recording synthetic publications. This is now the default and does not initialize provider clients:
 
 ```bash
 python -m bot_connectors.dispatch_all --dry-run
+python -m bot_connectors.dispatch_all --platform twitter --max 2
+python -m unittest discover -s tests -v
 ```
+
+Preview does not create workspace/cloud folders or write delivery ledgers. An old entry is treated as a preview only if its exact historical marker is `dry_run: true` and `external_id: "DRY_RUN_ID"`. Other old records remain blocked, and an unreadable ledger fails closed. This prevents a demo from silently marking a real queue item completed. Review generated metadata before moving any captions to the separate text scheduler.
 
 ### Configuring Bot Credentials
 
@@ -243,11 +247,15 @@ MASTODON_INSTANCE_URL=https://mastodon.social
 MASTODON_ACCESS_TOKEN=your_mastodon_bearer_token
 ```
 
-To publish pending items across all enabled networks:
+Actual dispatch is a separate, explicit operation. Before considering live delivery, separately verify the asset, rights, audience, and exact platform account; generated sidecars are drafts. A sidecar must contain a human-reviewed `review_status: "approved"` and a nonsecret `source_ref`. The program validates this declaration but does not independently prove approval. If the live connector cannot initialize, it reports blocked rather than treating the preview as a successful delivery. Example only:
 
 ```bash
-python -m bot_connectors.dispatch_all
+python -m bot_connectors.dispatch_all --live --platform twitter --max 1
 ```
+
+Each current-platform dispatch holds an exclusive local lock and persists a sending claim before invoking the provider. A missing/ambiguous provider ID is recorded as uncertain and is not automatically retried. A failed ledger write stops the send. If interrupted, preserve the ledger and lock until the remote account and local process are checked; do not rename or requeue the asset to bypass the hold. The existing filename-keyed ledger cannot identify equivalent assets under changed filenames or reconcile deliveries across other bots. Do not run multiple old/new dispatchers for one account. No live provider behavior was verified by the offline suite.
+
+For reviewed **text-only** copy, use the Unified Social Scheduler's brand queue (see `docs/BRAND_QUEUE_HANDOFF.md` in that repository). Do not add private media bytes or file paths to its text configuration, and do not automatically enable both text and media bots for the same scheduled slot. Instagram and media attachments are not supported by that text scheduler.
 
 ---
 
