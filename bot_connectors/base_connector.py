@@ -7,6 +7,7 @@ import os
 import sys
 import json
 import logging
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone
@@ -36,26 +37,62 @@ class BaseSocialMediaConnector:
         if self.dispatched_ledger_file.exists():
             try:
                 with open(self.dispatched_ledger_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Failed loading dispatch ledger {self.dispatched_ledger_file}: {e}")
+                    ledger = json.load(f)
+                if not isinstance(ledger, dict) or not isinstance(ledger.get("published"), dict):
+                    raise ValueError("invalid dispatch ledger")
+                return ledger
+            except (OSError, ValueError, TypeError):
+                raise ValueError("Cannot read dispatch ledger; preserve and review it before dispatch") from None
         return {"published": {}}
 
     def _save_ledger(self):
+        if self.dry_run:
+            return
+        # A partial write or failed claim must not permit provider delivery.
+        temp_path = None
         try:
-            with open(self.dispatched_ledger_file, "w", encoding="utf-8") as f:
-                json.dump(self.dispatched_ledger, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed saving dispatch ledger: {e}")
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.dispatched_ledger_file.parent,
+                    prefix=".dispatch-", delete=False) as output:
+                temp_path = Path(output.name)
+                json.dump(self.dispatched_ledger, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp_path, self.dispatched_ledger_file)
+        finally:
+            if temp_path and temp_path.exists():
+                temp_path.unlink()
 
     def is_already_published(self, media_path: Path) -> bool:
-        return media_path.name in self.dispatched_ledger.get("published", {})
+        records = self.dispatched_ledger.get("published", {})
+        if media_path.name not in records:
+            return False
+        entry = records[media_path.name]
+        # Prior versions incorrectly recorded previews in the publication ledger.
+        # Only the exact historical synthetic marker is known not to be a live delivery.
+        return not (isinstance(entry, dict) and entry.get("dry_run") is True
+                    and entry.get("external_id") == "DRY_RUN_ID")
 
     def mark_published(self, media_path: Path, external_post_id: str = ""):
+        if self.dry_run:
+            return  # A preview must never mutate the delivery ledger, even if called directly.
         self.dispatched_ledger.setdefault("published", {})[media_path.name] = {
             "published_at": datetime.now(timezone.utc).isoformat(),
             "external_id": external_post_id,
-            "dry_run": self.dry_run,
+            "dry_run": False,
+            "status": "sent",
+        }
+        self._save_ledger()
+
+    def mark_attempt(self, media_path: Path, status: str):
+        """Persist a claim before network delivery; ambiguous outcomes stay held."""
+        if self.dry_run:
+            return
+        self.dispatched_ledger.setdefault("published", {})[media_path.name] = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "external_id": "",
+            "dry_run": False,
+            "status": status,
         }
         self._save_ledger()
 
@@ -72,20 +109,30 @@ class BaseSocialMediaConnector:
             "title": media_path.stem.replace("_", " ").title(),
             "caption": "",
             "tags": ["#Shorts", "#Content", "#AI"],
-            "summary": ""
+            "summary": "",
+            "review_status": "draft",
+            "source_ref": ""
         }
 
         if sidecar.exists():
             try:
                 with open(sidecar, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                    if not isinstance(data, dict):
+                        raise ValueError("sidecar must be an object")
                     meta.update(data)
-            except Exception as e:
-                logger.warning(f"Could not read sidecar {sidecar.name}: {e}")
+            except (OSError, ValueError, TypeError):
+                logger.warning("Could not read metadata sidecar; manual review required")
+                meta["review_status"] = "draft"
+        if not all(isinstance(meta.get(k), str) for k in ("title", "caption", "source_ref")):
+            raise ValueError("invalid title/caption/source metadata")
+        if not isinstance(meta.get("tags"), list) or not all(
+                isinstance(tag, str) for tag in meta["tags"]):
+            raise ValueError("invalid tags metadata")
 
         # Strictly sanitize through Vocabulary Guard
-        meta["title"] = vocabulary_guard.sanitize_social_text(meta.get("title", ""))
-        meta["caption"] = vocabulary_guard.sanitize_social_text(meta.get("caption", ""))
+        meta["title"] = vocabulary_guard.sanitize_text(meta.get("title", ""))
+        meta["caption"] = vocabulary_guard.sanitize_text(meta.get("caption", ""))
         return meta
 
     def build_post_text(self, metadata: Dict[str, Any], max_len: int = 280) -> str:
@@ -94,7 +141,7 @@ class BaseSocialMediaConnector:
         tags = " ".join(metadata.get("tags", []))
         
         full_text = f"{caption}\n\n{tags}".strip()
-        safe_text = vocabulary_guard.sanitize_social_text(full_text)
+        safe_text = vocabulary_guard.sanitize_text(full_text)
 
         if len(safe_text) > max_len:
             safe_text = safe_text[: max_len - 3] + "..."
@@ -112,6 +159,25 @@ class BaseSocialMediaConnector:
         """
         Scans ALL_BOTS_MEDIA_INBOX, finds unposted media, and publishes each item.
         """
+        if type(max_items) is not int or not 1 <= max_items <= 100:
+            raise ValueError("max_items must be from 1 to 100")
+        if self.dry_run:
+            return self._publish_pending_queue(max_items)
+        # Exclusive lock serializes this platform's ledger across processes.
+        # If interrupted, preserve the lock/claim for deliberate reconciliation.
+        lock_path = self.dispatched_ledger_file.with_suffix(".lock")
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            raise ValueError("dispatch lock exists; verify no process or unresolved attempt before recovery") from None
+        try:
+            os.close(fd)
+            self.dispatched_ledger = self._load_ledger()
+            return self._publish_pending_queue(max_items)
+        finally:
+            lock_path.unlink()
+
+    def _publish_pending_queue(self, max_items):
         results = []
         if not self.inbox_dir.exists():
             return results
@@ -125,33 +191,42 @@ class BaseSocialMediaConnector:
         logger.info(f"[{self.platform_name.upper()}] Found {len(pending_files)} pending media items in inbox.")
 
         for media_path in pending_files[:max_items]:
-            meta = self.read_metadata_sidecar(media_path)
-            post_text = self.build_post_text(meta)
+            try:
+                meta = self.read_metadata_sidecar(media_path)
+                post_text = self.build_post_text(meta)
+            except (ValueError, TypeError):
+                results.append({"status": "review_required", "file": media_path.name})
+                continue
             is_video = media_path.suffix.lower() in {".mp4", ".mov"}
 
             logger.info(f"[{self.platform_name.upper()}] Posting {'video' if is_video else 'photo'}: {media_path.name}")
 
             if self.dry_run:
                 logger.info(f"  [DRY RUN] Would publish to {self.platform_name}: '{post_text}'")
-                self.mark_published(media_path, external_post_id="DRY_RUN_ID")
-                results.append({"status": "simulated", "file": media_path.name, "text": post_text})
+                results.append({"status": "simulated", "file": media_path.name, "text": post_text,
+                                "review_status": meta["review_status"]})
                 continue
 
-            try:
-                if is_video:
-                    post_id = self.post_video(media_path, post_text)
-                else:
-                    post_id = self.post_image(media_path, post_text)
+            # Generated captions are proposals, not permission to distribute media.
+            if meta["review_status"] != "approved" or not meta["source_ref"].strip():
+                results.append({"status": "review_required", "file": media_path.name})
+                continue
 
-                if post_id:
-                    self.mark_published(media_path, external_post_id=post_id)
-                    logger.info(f"  [+] Published successfully! Post ID: {post_id}")
-                    results.append({"status": "success", "file": media_path.name, "post_id": post_id})
-                else:
-                    logger.warning(f"  [-] Failed posting {media_path.name} to {self.platform_name}")
-                    results.append({"status": "failed", "file": media_path.name})
-            except Exception as e:
-                logger.error(f"  [!] Exception posting {media_path.name} to {self.platform_name}: {e}")
-                results.append({"status": "error", "file": media_path.name, "error": str(e)})
+            # Persist the attempt before calling any provider. A provider may
+            # return no ID even after actually publishing, so do not retry blindly.
+            self.mark_attempt(media_path, "sending")
+            try:
+                post_id = (self.post_video(media_path, post_text) if is_video
+                           else self.post_image(media_path, post_text))
+            except Exception:
+                post_id = None
+            if isinstance(post_id, str) and post_id.strip():
+                self.mark_published(media_path, external_post_id=post_id)
+                results.append({"status": "success", "file": media_path.name, "post_id": post_id})
+            else:
+                self.mark_attempt(media_path, "uncertain")
+                logger.warning("Uncertain delivery to %s; verify remote account before any retry",
+                               self.platform_name)
+                results.append({"status": "uncertain", "file": media_path.name})
 
         return results

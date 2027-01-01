@@ -1,69 +1,93 @@
-"""
-Unified Social Media Bot Dispatcher
-Iterates over all enabled social network connectors and publishes pending media from ALL_BOTS_MEDIA_INBOX.
-"""
+"""Review media dispatch offline by default; publish only with explicit selection."""
 
 import sys
 import logging
 from pathlib import Path
 
-# Ensure repo root is on sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core import config
-from core import vocabulary_guard
-from bot_connectors.twitter_x import TwitterXConnector
-from bot_connectors.facebook import FacebookConnector
-from bot_connectors.bluesky import BlueskyConnector
-from bot_connectors.mastodon import MastodonConnector
-from bot_connectors.tumblr import TumblrConnector
+from bot_connectors.base_connector import BaseSocialMediaConnector
 
 logger = logging.getLogger("UnifiedDispatcher")
+PLATFORMS = ("twitter", "facebook", "bluesky", "mastodon", "tumblr")
 
 
-def dispatch_all(dry_run: bool = False, max_per_network: int = 5):
-    config.ensure_workspace()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s"
-    )
+def live_connector(platform):
+    # Lazy imports: preview never initializes provider clients or needs their packages.
+    if platform == "twitter":
+        from bot_connectors.twitter_x import TwitterXConnector
+        return TwitterXConnector(dry_run=False)
+    if platform == "facebook":
+        from bot_connectors.facebook import FacebookConnector
+        return FacebookConnector(dry_run=False)
+    if platform == "bluesky":
+        from bot_connectors.bluesky import BlueskyConnector
+        return BlueskyConnector(dry_run=False)
+    if platform == "mastodon":
+        from bot_connectors.mastodon import MastodonConnector
+        return MastodonConnector(dry_run=False)
+    if platform == "tumblr":
+        from bot_connectors.tumblr import TumblrConnector
+        return TumblrConnector(dry_run=False)
+    raise ValueError("unsupported platform")
 
-    logger.info("=" * 60)
-    logger.info("Starting Unified Social Media Dispatch")
-    logger.info(f"Mode: {'DRY RUN (simulation)' if dry_run else 'LIVE PUBLISH'}")
-    logger.info("=" * 60)
 
-    connectors = [
-        TwitterXConnector(dry_run=dry_run),
-        FacebookConnector(dry_run=dry_run),
-        BlueskyConnector(dry_run=dry_run),
-        MastodonConnector(dry_run=dry_run),
-        TumblrConnector(dry_run=dry_run),
-    ]
-
+def dispatch_all(dry_run=True, max_per_network=5, platforms=None):
+    if platforms is None:
+        if not dry_run:
+            raise ValueError("live dispatch requires an explicit platform selection")
+        platforms = PLATFORMS
+    else:
+        platforms = tuple(dict.fromkeys(platforms))
+    if not platforms or any(platform not in PLATFORMS for platform in platforms):
+        raise ValueError("select supported platforms")
+    if type(max_per_network) is not int or not 1 <= max_per_network <= 100:
+        raise ValueError("max per network must be from 1 to 100")
+    # Do not create folders (including a mounted cloud drive), write state,
+    # or call any provider in review mode.
+    if not dry_run:
+        config.ensure_workspace()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    logger.info("Starting media dispatch: %s", "preview only" if dry_run else "explicit live")
     summary = {}
-    for conn in connectors:
-        logger.info(f"\n---> Processing platform: {conn.platform_name.upper()}")
+    for platform in platforms:
         try:
-            res = conn.publish_pending_queue(max_items=max_per_network)
-            summary[conn.platform_name] = res
-        except Exception as e:
-            logger.error(f"Error during {conn.platform_name} dispatch: {e}")
-            summary[conn.platform_name] = [{"error": str(e)}]
-
-    logger.info("\n" + "=" * 60)
-    logger.info("Dispatch Cycle Complete")
-    logger.info("=" * 60)
+            connector = (BaseSocialMediaConnector(platform, dry_run=True) if dry_run
+                         else live_connector(platform))
+            if not dry_run and connector.dry_run:
+                # Missing credentials/dependencies are not successful live dispatch.
+                summary[platform] = [{"status": "blocked", "error": "live connector not ready"}]
+                continue
+            summary[platform] = connector.publish_pending_queue(max_items=max_per_network)
+        except Exception:
+            # Avoid leaking provider exceptions or private local paths.
+            logger.error("Dispatch could not complete for %s; review the queue/ledger", platform)
+            summary[platform] = [{"status": "blocked", "error": "dispatch could not complete"}]
     return summary
 
 
-if __name__ == "__main__":
+def main(argv=None):
     import argparse
-    parser = argparse.ArgumentParser(description="Unified Social Media Dispatcher")
-    parser.add_argument("--dry-run", action="store_true", help="Simulate posting without publishing to networks")
-    parser.add_argument("--max", type=int, default=5, help="Maximum items to post per network per cycle")
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview only (default)")
+    mode.add_argument("--live", action="store_true", help="Actually publish approved media")
+    parser.add_argument("--platform", choices=PLATFORMS, action="append",
+                        help="Select platform; repeat to select multiple")
+    parser.add_argument("--max", type=int, default=5, help="Maximum items per platform")
+    args = parser.parse_args(argv)
+    if args.live and not args.platform:
+        parser.error("--live requires at least one explicit --platform")
+    try:
+        summary = dispatch_all(dry_run=not args.live, max_per_network=args.max, platforms=args.platform)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return int(any(entry.get("status") in ("blocked", "failed", "error", "uncertain")
+                   for entries in summary.values() for entry in entries))
 
-    dispatch_all(dry_run=args.dry_run, max_per_network=args.max)
+
+if __name__ == "__main__":
+    sys.exit(main())
